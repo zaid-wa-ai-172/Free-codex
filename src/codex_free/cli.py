@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from . import catalog, providers, server
+from .dashboard import DEFAULT_PORT as DASHBOARD_PORT, cmd_dashboard
 from .server import Config, DEFAULT_PORT
 
 def _key_for(provider: providers.Provider, override_env: Optional[str]) -> Optional[str]:
@@ -226,6 +227,12 @@ def build_parser() -> argparse.ArgumentParser:
     init = sub.add_parser("init", help="write ~/.codex/config.toml provider block")
     common(init)
     init.set_defaults(func=cmd_init)
+
+    dashboard = sub.add_parser("dashboard", help="open the local setup dashboard")
+    dashboard.add_argument("--port", type=int, default=DASHBOARD_PORT,
+                           help="dashboard port (0 picks a free port)")
+    dashboard.add_argument("--no-open", action="store_true", help="print the URL without opening a browser")
+    dashboard.set_defaults(func=cmd_dashboard)
 
     models = sub.add_parser("models", help="list known providers and models")
     models.set_defaults(func=cmd_models)
