@@ -45,6 +45,7 @@ class Config:
     reasoning_effort: Optional[str] = None
     verbose: bool = False
     client_token: Optional[str] = None
+    tool_policy: Any = None
 
     def route_for(self, requested_model: str) -> Route:
         provider_id, model = provider_registry.split_model_slug(requested_model)
@@ -132,6 +133,11 @@ class Handler(BaseHTTPRequestHandler):
             sys.stderr.write("[codex-free] %s\n" % (fmt % args))
 
     # -- plumbing --------------------------------------------------------
+    def _upstream_chunks(self, upstream):
+        chunks = iter_chunks(upstream)
+        guard = self.config.tool_policy
+        return guard.stream(chunks) if guard else chunks
+
     def _read_json(self) -> Dict[str, Any]:
         length = int(self.headers.get("content-length") or 0)
         raw = self.rfile.read(length) if length else b"{}"
@@ -228,6 +234,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": {"message": str(error)}})
             return
 
+        if self.config.tool_policy:
+            self.config.tool_policy.select(payload)
+
         wants_stream = body.get("stream", True)
         if not wants_stream:
             self._non_streaming(route, payload, specs)
@@ -239,7 +248,7 @@ class Handler(BaseHTTPRequestHandler):
             self._write_chunk(frame)
         try:
             with open_upstream(route, payload) as upstream:
-                for chunk in iter_chunks(upstream):
+                for chunk in self._upstream_chunks(upstream):
                     for frame in builder.feed(chunk):
                         self._write_chunk(frame)
         except urllib.error.HTTPError as error:
@@ -248,7 +257,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload.pop("stream_options", None)
                 try:
                     with open_upstream(route, payload) as upstream:
-                        for chunk in iter_chunks(upstream):
+                        for chunk in self._upstream_chunks(upstream):
                             for frame in builder.feed(chunk):
                                 self._write_chunk(frame)
                     for frame in builder.finish():
@@ -287,6 +296,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with open_upstream(route, payload) as upstream:
                 chunk = json.loads(upstream.read() or b"{}")
+                if self.config.tool_policy:
+                    self.config.tool_policy.check(chunk)
         except urllib.error.HTTPError as error:
             detail = error.read().decode("utf-8", "replace")[:2000]
             self._send_json(

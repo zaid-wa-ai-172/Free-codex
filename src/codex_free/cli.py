@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import List, Optional
 
 from . import catalog, providers, server
+from . import telegram_bridge, telegram_task
+from .telegram_policy import ToolPolicy
 from .dashboard import DEFAULT_PORT as DASHBOARD_PORT, cmd_dashboard
 from .server import Config, DEFAULT_PORT
 
@@ -192,6 +194,83 @@ def cmd_run(args) -> int:
             handle.server_close()
 
 
+
+class _TelegramConfig(Config):
+    def route_for(self, requested_model: str):
+        # A Telegram task cannot switch the proxy to another provider or endpoint.
+        return super().route_for("")
+
+
+def _telegram_reply(stdout: str) -> str:
+    answer = ""
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+
+        item = event.get("item") or {}
+        if event.get("type") == "item.completed" and item.get("type") == "agent_message":
+            answer = item.get("text", "")
+        if event.get("type") == "turn.failed":
+            raise RuntimeError("Codex could not complete the task.")
+
+    return answer
+
+
+def cmd_telegram(args) -> int:
+    try:
+        workspace = telegram_task.workspace_root(args.workspace)
+        if args.isolated:
+            binary = telegram_task.native_binary("codex", args.cli_binary)
+            runner = telegram_task.Sandbox(workspace, binary)
+        else:
+            binary_path = args.cli_binary or shutil.which("codex")
+            if not binary_path:
+                raise ValueError("Install codex or set --cli-binary first.")
+            binary = Path(binary_path).expanduser().resolve(strict=True)
+            runner = telegram_task.NativeGuardrails(workspace, binary)
+        runner.preflight()
+    except (OSError, ValueError) as error:
+        print("Telegram cannot start: %s" % error, file=sys.stderr)
+        return 2
+
+    provider = providers.get(args.provider)
+    model = args.model or (provider.models or ("local-model",))[0]
+    token = secrets.token_urlsafe(32)
+    config = _TelegramConfig(provider=args.provider, model=model, upstream=args.upstream,
+                             key_env=args.key_env, reasoning_effort=args.reasoning_effort,
+                             keep_namespaces=args.keep_namespaces, client_token=token,
+                             tool_policy=ToolPolicy(workspace, Path("/workspace") if args.isolated else workspace,
+                                                    "codex"))
+    bot_token = os.environ.get(telegram_bridge.TOKEN_ENV)
+    if bot_token and config.route_for("").api_key == bot_token:
+        print("The Telegram token cannot also be used as the provider API key.", file=sys.stderr)
+        return 2
+
+    def configure(runtime, port, isolated, prompt):
+        prompt = ("This is a Telegram coding task. Use apply_patch to edit workspace files; available shell operations are only pwd, ls, rg --files, and single-file cat. "
+                  "Do not claim you ran tests. User request follows:\n\n" + prompt)
+        _write_catalog(args, runtime / "models.json")
+        catalog_location = Path("/bridge/models.json") if isolated else runtime / "models.json"
+        overrides = _codex_overrides(args, catalog_location, port)
+        command = ["-c", 'approval_policy="never"', "-c", 'web_search="disabled"',
+                   "--disable", "apps", "--disable", "hooks"]
+        if sys.platform == "win32":
+            command += ["-c", 'windows.sandbox="unelevated"']
+        command += overrides + ["exec", "--sandbox", "workspace-write", "--skip-git-repo-check",
+                                "--ignore-user-config", "--ignore-rules", "--ephemeral", "--json", "-"]
+        return command, {"CODEX_FREE_KEY": token}, prompt, _telegram_reply
+
+    print("Telegram workspace: %s" % workspace, flush=True)
+    print("Mode: %s" % ("Linux isolation" if args.isolated else "native CLI guardrails (not OS isolation)"),
+          flush=True)
+    return telegram_bridge.serve(lambda prompt: telegram_task.run_task(
+        runner, lambda: server.serve_in_thread(config, 0), configure, prompt))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="codex-free",
@@ -199,20 +278,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command")
 
-    def common(p, with_model=True):
+    def common(p, with_model=True, launcher_flags=True):
         p.add_argument("--provider", default="ollama", choices=sorted(providers.PROVIDERS))
         if with_model:
             p.add_argument("--model", help="upstream model id")
         p.add_argument("--upstream", help="override the provider base URL")
         p.add_argument("--key-env", help="env var holding the API key")
-        p.add_argument("--port", type=int, default=DEFAULT_PORT)
+        if launcher_flags:
+            p.add_argument("--port", type=int, default=DEFAULT_PORT)
         p.add_argument("--keep-namespaces", action="store_true",
                        help="expose namespace tools as ns__tool (experimental)")
         p.add_argument("--reasoning-effort", choices=["low", "medium", "high"],
                        help="forward a reasoning effort to the upstream")
         p.add_argument("--context-window", type=int, default=131072,
                        help="context window to advertise to Codex")
-        p.add_argument("--verbose", action="store_true")
+        if launcher_flags:
+            p.add_argument("--verbose", action="store_true")
 
     serve = sub.add_parser("serve", help="run the proxy only")
     common(serve)
@@ -227,6 +308,13 @@ def build_parser() -> argparse.ArgumentParser:
     init = sub.add_parser("init", help="write ~/.codex/config.toml provider block")
     common(init)
     init.set_defaults(func=cmd_init)
+
+    telegram = sub.add_parser("telegram", help="run a private Telegram coding bot in the foreground")
+    common(telegram, launcher_flags=False)
+    telegram.add_argument("--workspace", required=True, help="absolute path to one dedicated project folder")
+    telegram.add_argument("--cli-binary", help="path to the installed native CLI binary")
+    telegram.add_argument("--isolated", action="store_true", help="require Linux bubblewrap isolation")
+    telegram.set_defaults(func=cmd_telegram)
 
     dashboard = sub.add_parser("dashboard", help="open the local setup dashboard")
     dashboard.add_argument("--port", type=int, default=DASHBOARD_PORT,
