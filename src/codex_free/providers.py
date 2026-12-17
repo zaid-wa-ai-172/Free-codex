@@ -7,7 +7,8 @@ the only kinds listed here: no subscription logins, no resold accounts.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import os
+from dataclasses import dataclass
 from typing import Optional
 
 
@@ -145,3 +146,15 @@ def split_model_slug(model):
     if sep and head in PROVIDERS and rest:
         return head, rest
     return None, model
+
+
+
+def client_env(key_env: Optional[str]) -> dict:
+    """Keep upstream credentials out of the launched agent and its tools."""
+    env = dict(os.environ)
+    for provider in PROVIDERS.values():
+        if provider.key_env:
+            env.pop(provider.key_env, None)
+    if key_env:
+        env.pop(key_env, None)
+    return env

@@ -6,6 +6,7 @@ OpenAI-compatible backend you configured.
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import socket
@@ -17,7 +18,6 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Iterator, Optional
 
-from . import gemini
 from . import providers as provider_registry
 from .stream import ResponsesStream
 from .translate import TranslationError, build_chat_request
@@ -44,6 +44,7 @@ class Config:
     keep_namespaces: bool = False
     reasoning_effort: Optional[str] = None
     verbose: bool = False
+    client_token: Optional[str] = None
 
     def route_for(self, requested_model: str) -> Route:
         provider_id, model = provider_registry.split_model_slug(requested_model)
@@ -59,7 +60,7 @@ class Config:
         return Route(
             provider_id=provider.id,
             base_url=self.upstream or provider.base_url,
-            model=self.model or requested_model,
+            model=self.model or model or (provider.models or ("local-model",))[0],
             api_key=self.api_key
             or (os.environ.get(self.key_env, "") if self.key_env else None)
             or (os.environ.get(provider.key_env, "") if provider.key_env else None),
@@ -79,6 +80,14 @@ def _chat_url(base_url: str) -> str:
     return base + "/chat/completions"
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+UPSTREAM_OPENER = urllib.request.build_opener(NoRedirect)
+
+
 def open_upstream(route: Route, payload: Dict[str, Any]):
     headers = {
         "content-type": "application/json",
@@ -92,7 +101,7 @@ def open_upstream(route: Route, payload: Dict[str, Any]):
         headers=headers,
         method="POST",
     )
-    return urllib.request.urlopen(request, timeout=UPSTREAM_TIMEOUT)
+    return UPSTREAM_OPENER.open(request, timeout=UPSTREAM_TIMEOUT)
 
 
 def iter_chunks(response) -> Iterator[Dict[str, Any]]:
@@ -162,21 +171,6 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/health", ""):
             self._send_json(200, {"status": "ok", "provider": self.config.provider})
             return
-        if path.startswith("/v1beta/models"):
-            data = []
-            for provider in provider_registry.PROVIDERS.values():
-                for model in provider.models:
-                    slug = "%s/%s" % (provider.id, model)
-                    data.append(
-                        {
-                            "name": "models/" + slug,
-                            "displayName": slug,
-                            "supportedGenerationMethods": [
-                                "generateContent", "streamGenerateContent"],
-                        }
-                    )
-            self._send_json(200, {"models": data})
-            return
         if path == "/v1/models":
             data = []
             for provider in provider_registry.PROVIDERS.values():
@@ -193,8 +187,11 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(404, {"error": {"message": "not found: %s" % path}})
 
     def do_POST(self):  # noqa: N802 - http.server naming
-        if "/models/" in self.path:
-            self._handle_gemini()
+        token = self.config.client_token
+        supplied = self.headers.get("Authorization", "").removeprefix("Bearer ")
+        if token and not hmac.compare_digest(supplied.encode("utf-8"), token.encode("utf-8")):
+            self.close_connection = True
+            self._send_json(401, {"error": {"code": 401, "message": "Invalid local proxy token"}})
             return
         path = self.path.split("?")[0].rstrip("/")
         if path != "/v1/responses":
@@ -315,64 +312,6 @@ class Handler(BaseHTTPRequestHandler):
         list(builder.feed(chunk))
         list(builder.finish())
         self._send_json(200, builder.completed_response())
-
-
-    # -- Gemini API (Antigravity CLI) ------------------------------------
-    def _handle_gemini(self) -> None:
-        model_id, method, stream = gemini.parse_path(self.path)
-        if not model_id or method not in ("generateContent", "streamGenerateContent"):
-            self._send_json(
-                404, {"error": {"code": 404, "message": "unsupported path"}})
-            return
-        try:
-            body = self._read_json()
-        except TranslationError as error:
-            self._send_json(400, {"error": {"code": 400, "message": str(error)}})
-            return
-
-        route = self.config.route_for(model_id)
-        log(self.config, "gemini model=%s -> %s (%s)"
-            % (model_id, route.model, route.provider_id))
-        try:
-            payload, _ = gemini.build_chat_request(
-                body,
-                model=route.model,
-                keep_namespaces=self.config.keep_namespaces,
-                reasoning_effort=self.config.reasoning_effort,
-            )
-        except (ValueError, TranslationError) as error:
-            self._send_json(400, {"error": {"code": 400, "message": str(error)}})
-            return
-
-        reply = gemini.GeminiReply(route.model)
-        if stream:
-            self._start_sse()
-            try:
-                with open_upstream(route, payload) as upstream:
-                    for chunk in iter_chunks(upstream):
-                        for piece in reply.feed(chunk):
-                            self._write_chunk(
-                                ("data: %s\n\n" % json.dumps(piece)).encode())
-                self._write_chunk(
-                    ("data: %s\n\n" % json.dumps(reply.stream_final())).encode())
-            except Exception as error:  # noqa: BLE001 - surfaced to the client
-                self._write_chunk(
-                    ("data: %s\n\n" % json.dumps(
-                        {"error": {"code": 502, "message": str(error)}})).encode())
-            self._end_chunked()
-            return
-
-        payload = dict(payload, stream=False)
-        payload.pop("stream_options", None)
-        try:
-            with open_upstream(route, payload) as upstream:
-                chunk = json.loads(upstream.read() or b"{}")
-        except Exception as error:  # noqa: BLE001 - surfaced to the client
-            self._send_json(
-                502, {"error": {"code": 502, "message": str(error)}})
-            return
-        reply.feed(chunk)
-        self._send_json(200, reply.full_response())
 
 
 class ProxyServer(ThreadingHTTPServer):

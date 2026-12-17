@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codex-free"
-version = "0.1.0"
+version = "0.2.0"
 description = "Run the OpenAI Codex CLI against free-tier or local OpenAI-compatible models"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -24,7 +24,7 @@ dependencies = []
 codex-free = "codex_free.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/YOUR-USER/codex-free"
+Homepage = "https://github.com/zaid-wa-ai-172/Free-codex"
 
 [tool.setuptools.packages.find]
 where = ["src"]

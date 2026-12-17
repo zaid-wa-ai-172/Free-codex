@@ -1,85 +1,56 @@
-"""End-to-end check: real Codex CLI -> codex-free proxy -> stub chat backend."""
+"""Run the installed launcher and vendor CLI against an isolated stub backend."""
 
-from __future__ import annotations
-
-import json
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "src"))
-sys.path.insert(0, str(HERE))
-
-import fake_upstream  # noqa: E402
-from codex_free import catalog, server  # noqa: E402
-from codex_free.server import Config  # noqa: E402
-
-UPSTREAM_PORT = 8799
-PROXY_PORT = 8791
+import fake_upstream
 
 
 def main() -> int:
-    codex = shutil.which("codex") or "/tmp/codex-install/node_modules/.bin/codex"
-    if not codex or not Path(codex).exists():
-        print("SKIP: codex CLI not installed")
-        return 0
-
-    fake_upstream.start(UPSTREAM_PORT)
-    config = Config(
-        provider="custom",
-        model="stub-model",
-        upstream="http://127.0.0.1:%d/v1" % UPSTREAM_PORT,
-        verbose=True,
-    )
-    proxy = server.serve_in_thread(config, PROXY_PORT)
-
-    home = Path(tempfile.mkdtemp(prefix="codexfree-", dir=os.path.expanduser("~")))
-    catalog_path = catalog.write_catalog(
-        home / "codex-free-models.json",
-        [catalog.catalog_entry("custom/stub-model", display_name="Stub", priority=0)],
-    )
-
-    overrides = []
-    for key, value in {
-        "model_provider": "codex_free",
-        "model_providers.codex_free.name": "codex-free",
-        "model_providers.codex_free.base_url": "http://127.0.0.1:%d/v1" % PROXY_PORT,
-        "model_providers.codex_free.env_key": "CODEX_FREE_KEY",
-        "model_providers.codex_free.wire_api": "responses",
-        "model_catalog_json": str(catalog_path),
-        "model": "custom/stub-model",
-    }.items():
-        overrides.extend(["-c", "%s=%s" % (key, json.dumps(value))])
-
-    env = dict(os.environ, CODEX_HOME=str(home), CODEX_FREE_KEY="local-test")
-    command = [codex, "exec", *overrides, "--skip-git-repo-check",
-               "--sandbox", "read-only", "-c", 'approval_policy="never"',
-               "run the echo command and report what it printed"]
-    print("running:", " ".join(command))
-    completed = subprocess.run(command, env=env, capture_output=True, text=True,
-                               stdin=subprocess.DEVNULL, timeout=180)
-    print("--- codex stdout ---")
-    print(completed.stdout[-3000:])
-    print("--- codex stderr ---")
-    print(completed.stderr[-2000:])
-
-    proxy.shutdown()
-    proxy.server_close()
-
-    text = completed.stdout + completed.stderr
+    vendor = 'codex'
+    launcher = 'codex-free'
+    cli_args = ['exec', '--skip-git-repo-check', '--sandbox', 'read-only', '-c', 'approval_policy="never"', 'Run the echo command and report what it printed.']
+    expected = 'hello-from-codex-free'
+    for executable in (vendor, launcher):
+        if not shutil.which(executable):
+            print("FAIL: %s not installed" % executable)
+            return 1
+    subprocess.run([vendor, "--version"], check=True)
+    fake_upstream._Handler.requests.clear()
+    backend = fake_upstream.start(0)
+    try:
+        with tempfile.TemporaryDirectory(dir=str(Path.home())) as temp:
+            home = Path(temp) / "home"
+            home.mkdir()
+            (home / ".codex").mkdir()
+            env = dict(os.environ, HOME=str(home), CODEX_HOME=str(home / ".codex"),
+                       XDG_CONFIG_HOME=str(home / ".config"),
+                       XDG_CACHE_HOME=str(home / ".cache"),
+                       XDG_DATA_HOME=str(home / ".local/share"),
+                       XDG_STATE_HOME=str(home / ".local/state"))
+            command = [launcher, "run", "--provider", "custom", "--model", "stub-model",
+                       "--upstream", "http://127.0.0.1:%d/v1" % backend.server_port,
+                       "--port", "0", "--", *cli_args]
+            result = subprocess.run(command, cwd=temp, env=env, capture_output=True,
+                                    text=True, stdin=subprocess.DEVNULL, timeout=120)
+    finally:
+        backend.shutdown()
+        backend.server_close()
+    print(result.stdout)
+    if result.returncode:
+        print(result.stderr)
+    requests = fake_upstream._Handler.requests
+    last = requests[-1] if requests else {}
+    tool_messages = [m for m in last.get("messages", []) if m.get("role") == "tool"]
     checks = {
-        "codex exited 0": completed.returncode == 0,
-        "tool ran (echo output came back)": "hello-from-codex-free" in text,
-        "assistant reply streamed": "tool said:" in text,
-        "two upstream turns": len(fake_upstream._Handler.requests) == 2,
-        "second turn carried tool result": any(
-            m.get("role") == "tool"
-            for m in (fake_upstream._Handler.requests[-1].get("messages") or [])
-        ),
+        "CLI exited 0": result.returncode == 0,
+        "shell tool ran and returned its output": any(expected in str(m.get("content")) for m in tool_messages),
+        "assistant reply streamed": "tool said:" in result.stdout and expected in result.stdout,
+        "two upstream turns": len(requests) == 2,
+        "target model passed through": bool(requests) and all(r.get("model") == "stub-model" for r in requests),
     }
     for name, ok in checks.items():
         print(("PASS  " if ok else "FAIL  ") + name)

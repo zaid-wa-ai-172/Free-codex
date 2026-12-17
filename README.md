@@ -1,120 +1,79 @@
 # codex-free
 
-Run the OpenAI Codex CLI and the Google Antigravity CLI against free-tier APIs
-and local models.
-
-Both agents speak a protocol almost no free or local backend implements. Codex
-talks the Responses API (`model_providers.<id>.wire_api` accepts `responses`
-only); Antigravity talks the Gemini API. Everything else speaks Chat
-Completions. `codex-free` is a small local proxy that translates both, plus
-launchers that point each agent at it.
-
-```
-codex CLI  ──/v1/responses──┐                    ┌──▶ free-tier API
-                            ├─▶ codex-free  ─────┤
-agy        ──/v1beta/…──────┘   127.0.0.1:8791    └──▶ local model
-```
-
-No runtime dependencies. Python 3.9 or newer, standard library only.
-
-## What it is not
-
-It does not convert a ChatGPT, Copilot or Claude subscription into an API.
-There is no subscription login, no borrowed OAuth client, no client
-impersonation, and no account rotation here: you bring your own key for a
-provider that offers one, or you run a model locally. Keep it that way when you
-hack on it.
+Run OpenAI's Codex CLI with your own local model or an OpenAI-compatible provider.
+The loopback proxy translates the OpenAI Responses API into Chat Completions. It
+shuts down when the CLI exits.
 
 ## Install
 
+Install [Codex CLI](https://github.com/openai/codex) (`npm install -g @openai/codex@0.178.0`) and Python 3.9 or newer. This package has no runtime Python dependencies.
+
 ```bash
-git clone https://github.com/YOUR-USER/codex-free.git
-cd codex-free
-python3 -m pip install -e .        # or: pipx install .
-npm install -g @openai/codex       # the real Codex CLI, if you don't have it
+git clone https://github.com/zaid-wa-ai-172/Free-codex.git
+cd Free-codex
+pipx install .
 ```
 
-## Quick start
+Or run `python -m pip install .` in a virtual environment.
 
-Local model:
+## Run
+
+Start Ollama if it is not already running, then use a tool-capable model:
 
 ```bash
 ollama pull qwen3-coder:30b
-ollama serve
 codex-free run --provider ollama --model qwen3-coder:30b
 ```
 
-A free tier:
+For a hosted provider, put your own key in its environment variable (see the
+provider table) before running:
 
 ```bash
-export GROQ_API_KEY=gsk_...
 codex-free run --provider groq --model llama-3.3-70b-versatile
 ```
 
-`codex-free run` starts the proxy in the background, launches `codex` with the
-right overrides, and shuts the proxy down when Codex exits. Anything after `--`
-goes to Codex:
+For any other Chat Completions endpoint:
 
 ```bash
-codex-free run --provider cerebras --model qwen-3-coder-480b -- exec "fix the failing test"
+codex-free run --provider custom --upstream http://localhost:8000/v1 --model my-model
 ```
 
-### Persistent config (Codex App, VS Code extension)
+Add `--key-env MY_API_KEY` when a custom endpoint requires a key. Model IDs in
+these examples are examples, not an availability or price guarantee. Use
+`codex-free models` for more examples, and confirm pricing and current models
+with your provider before use.
 
-Those clients read `~/.codex/config.toml`, so write the block once:
+Pass Codex arguments after `--`:
 
 ```bash
-codex-free init --provider groq --model llama-3.3-70b-versatile
-codex-free serve --provider groq      # in another terminal
-codex                                  # or the app / extension
+codex-free run --provider ollama --model qwen3-coder:30b -- exec "Summarize this repository"
 ```
 
-`init` writes the `codex_free` provider block, a model catalog for the picker,
-and the `model_provider` / `model` keys. It replaces any previous
-`codex-free` block and those three top-level keys; everything else in your
-config is left alone.
+Use `codex-free doctor --provider <id>` to check the installation, key variable,
+and upstream. Set `--context-window` to the model's actual context size. `run`
+uses a temporary model catalog and leaves persistent Codex config alone.
 
-## Antigravity CLI
+### Persistent Codex configuration
 
-Google's `agy` can run against any Gemini-compatible endpoint: it reads
-`GEMINI_API_KEY` and `GOOGLE_GEMINI_BASE_URL`, and a `modelProvider` of
-`gemini` in its settings. `codex-free antigravity` starts the proxy, hands
-Antigravity a session-only settings file declaring your model, and launches it:
+`init` changes `model_provider`, `model`, and `model_catalog_json` in
+`$CODEX_HOME/config.toml` (normally `~/.codex/config.toml`) and installs the
+`codex_free` provider block. Save a copy of your config first if you want to undo
+it later. Start `serve` in another terminal and make `CODEX_FREE_KEY` available to
+Codex; it is a local placeholder and must not be a real provider key.
 
 ```bash
-codex-free antigravity --provider groq --model llama-3.3-70b-versatile
+codex-free init --provider ollama --model qwen3-coder:30b
+# Set CODEX_FREE_KEY to the same private random value in both terminals.
+# Generate a random value with: python -c 'import secrets; print(secrets.token_urlsafe(32))'
+codex-free serve --provider ollama --model qwen3-coder:30b
+# In the other terminal (with the same CODEX_FREE_KEY exported):
+codex
 ```
 
-Arguments after `--` go to `agy`:
-
-```bash
-codex-free antigravity --provider ollama --model qwen3-coder:30b -- \
-  -p "summarise this repo" --dangerously-skip-permissions
-```
-
-What it sets up, all session-scoped:
-
-- `--settings <temp file>` with `modelProvider: "gemini"` and a
-  `customModelsConfig` entry for your model. Your own
-  `~/.gemini/antigravity-cli/settings.json` is never touched.
-- `GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8791` (the proxy root, as Google's
-  docs require: no `/v1` or `/v1beta` suffix).
-- `GEMINI_API_KEY` set to a local placeholder; the real provider key stays
-  inside the proxy and goes only to your upstream.
-
-Antigravity then calls `POST /v1beta/models/<model>:streamGenerateContent`,
-which the proxy translates to Chat Completions, including `functionCall` and
-`functionResponse` parts so its `run_command`, `read_file` and other tools keep
-working.
-
-Notes:
-
-- Tested with `agy` 1.5.32. `--settings` needs a recent build; run `agy update`.
-- Custom endpoints are a CLI feature. Google's docs cover `GOOGLE_GEMINI_BASE_URL`
-  for the CLI and SDK, not the desktop app, so this launcher targets the CLI.
-- In print mode (`-p`) Antigravity needs `--dangerously-skip-permissions` or a
-  permission mode, exactly as it does against Google's own endpoint. That flag
-  is yours to choose; this tool never adds it for you.
+The launcher targets the CLI. It translates `/v1/responses` text and tool calls,
+including streamed calls and results, to Chat Completions. It does not provide
+OpenAI-hosted tools, signed reasoning, or stored response IDs. The selected model
+needs tool calling and enough context for the CLI's prompts.
 
 ## Providers
 
@@ -131,101 +90,29 @@ Notes:
 | `mistral` | free tier | `MISTRAL_API_KEY` | `https://api.mistral.ai/v1` |
 | `custom` | anything | `--key-env` | `--upstream` |
 
-`codex-free models` prints the list with example model ids. Free-tier limits
-and available models change without notice, so check the provider's own page.
+## What this is not
 
-Any other OpenAI-compatible endpoint:
+Use your own API key or a local model. This is not a subscription bridge. It does
+not reuse subscription credentials, impersonate any client, or bypass paid limits,
+quotas or rate limits. Provider terms and pricing still apply. This is an
+independent project, not affiliated with OpenAI. Licensed under MIT.
 
-```bash
-codex-free run --provider custom \
-  --upstream http://localhost:8000/v1 \
-  --model my-model
-```
+The proxy listens on loopback only and checks a local token before forwarding
+requests. Cloud requests send prompts, context, and tool results
+to the selected provider; read its data policies before sending sensitive code.
+Provider keys are loaded from environment variables, not from launcher arguments.
+The launcher sets a per-run token for the local client and removes known upstream
+key variables, plus any specified `--key-env`, from the child process environment.
 
-You can also route per model, so one proxy serves several backends:
-`codex --model groq/llama-3.3-70b-versatile`.
-
-## Commands
-
-| command | what it does |
-| --- | --- |
-| `codex-free run` | start the proxy and launch Codex |
-| `codex-free antigravity` | start the proxy and launch Antigravity CLI against it |
-| `codex-free serve` | run the proxy alone (for the app, the extension, or curl) |
-| `codex-free init` | write the provider block into `~/.codex/config.toml` |
-| `codex-free models` | list providers and example models |
-| `codex-free doctor` | check Codex, the key and the upstream endpoint |
-
-Flags that matter: `--context-window` (what Codex is told the model can hold,
-default 131072), `--reasoning-effort {low,medium,high}` (only sent when you set
-it), `--keep-namespaces` (see below), `--verbose` (log each request to stderr).
-
-## What the translation handles
-
-- `instructions` and `developer` messages become system messages.
-- `function` tools become chat function tools; arguments stream back as
-  `response.function_call_arguments.delta`.
-- `custom` (freeform) tools such as `apply_patch` become a function with one
-  `input` string, and the reply is rebuilt as a `custom_tool_call`.
-- Tool calls and results round trip by `call_id`, including parallel calls in
-  one turn.
-- Text and argument deltas stream as they arrive; the final
-  `response.completed` carries the full output and usage.
-- Image parts are forwarded as `image_url` content when the model takes them.
-
-For Antigravity, the same proxy also accepts the Gemini API
-(`/v1beta/models/<id>:generateContent` and `:streamGenerateContent`): system
-instructions, `contents` turns, `functionDeclarations` tools, `functionCall`
-and `functionResponse` parts, `inlineData` images and `generationConfig`
-limits are all mapped onto the same Chat Completions request.
-
-## What it drops, and why
-
-| Dropped | Reason |
-| --- | --- |
-| `namespace` tools (`goals`, `multi_agent_v1`, `message_user`) | Chat Completions has no nested tools. `--keep-namespaces` flattens them to `ns__tool`; experimental, since Codex may not match the call back to its registry. |
-| hosted `web_search` tool | Not expressible as a chat tool. |
-| `reasoning` items, `include: reasoning.encrypted_content` | The proxy is stateless and cannot replay provider-signed reasoning. Codex resends full history each turn anyway. |
-| `previous_response_id` | Same reason; the full `input` is used instead. |
-
-## Notes and limits
-
-- The model must support tool calling and a long enough context. Small local
-  models often can't hold Codex's tool loop; 14B and up is a reasonable floor
-  for `qwen2.5-coder` / `qwen3-coder` class models.
-- Set `--context-window` to the model's real window. Codex budgets its prompt
-  from that number, so an inflated value causes upstream 400s mid-task.
-- Codex's own features that need OpenAI-hosted tools (web search, sub-agents)
-  are unavailable through this proxy.
-- Verified end to end against Codex CLI 0.178.0 with a stub chat backend: tool
-  call, execution, result round trip and streamed answer.
-
-If Codex prints `Reconnecting... 1/5` and then `stream disconnected`, the proxy
-could not reach the upstream. Run `codex-free doctor --provider <id>` to see the
-key and endpoint it is using; the same message appears for a wrong model id,
-since most providers answer 404 for those.
-
-## Security
-
-- The proxy binds `127.0.0.1` only.
-- Your key goes to the configured upstream and nowhere else. No telemetry, no
-  analytics, no phone-home.
-- `codex-free init` edits `~/.codex/config.toml`; read what it wrote before you
-  commit it to a dotfiles repo.
-
-## Development
+## Test
 
 ```bash
-python3 -m unittest discover -s tests -t .    # unit tests
-python3 tests/e2e_codex.py                    # real Codex CLI against a stub backend
-python3 tests/e2e_antigravity.py              # real Antigravity CLI against the same stub
+python -m unittest discover -s tests -t .
+python -m pip install .
+python tests/e2e_codex.py
 ```
 
-Layout: `translate.py` (Responses request to chat request), `stream.py` (chat
-chunks back to Responses events), `gemini.py` (Gemini API in and out, for
-Antigravity), `server.py` (the HTTP proxy), `catalog.py` (Codex config and model
-catalog), `providers.py` (the backend list), `cli.py`.
-
-Independent project, not affiliated with OpenAI. Codex is OpenAI's.
-
-MIT licensed.
+The end-to-end test runs the installed launcher and Codex CLI 0.178.0 against a
+local stub. It checks the model ID, shell tool call, tool result round trip,
+and streamed answer. No live provider accounts or API keys are needed for CI.
+The test does not establish compatibility with every real backend or model.

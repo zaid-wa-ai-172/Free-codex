@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -16,9 +17,6 @@ from typing import List, Optional
 
 from . import catalog, providers, server
 from .server import Config, DEFAULT_PORT
-
-LOCAL_KEY = "codex-free-local"
-
 
 def _key_for(provider: providers.Provider, override_env: Optional[str]) -> Optional[str]:
     env = override_env or provider.key_env
@@ -33,7 +31,7 @@ def _check_backend(config: Config, port: int) -> int:
     if key:
         request.add_header("authorization", "Bearer " + key)
     try:
-        with urllib.request.urlopen(request, timeout=15) as response:
+        with server.UPSTREAM_OPENER.open(request, timeout=15) as response:
             body = json.loads(response.read() or b"{}")
     except urllib.error.HTTPError as error:
         print("  upstream %s answered %s" % (base, error.code))
@@ -105,7 +103,7 @@ def _codex_overrides(args, catalog_path: Path, port: int) -> List[str]:
     return out
 
 
-def _write_catalog(args, port: int) -> Path:
+def _write_catalog(args, path: Optional[Path] = None) -> Path:
     provider = providers.get(args.provider)
     models = [args.model] if args.model else list(provider.models) or ["local-model"]
     entries = [
@@ -118,13 +116,13 @@ def _write_catalog(args, port: int) -> Path:
         )
         for index, model in enumerate(models)
     ]
-    path = catalog.codex_home() / "codex-free-models.json"
+    path = path or catalog.codex_home() / "codex-free-models.json"
     return catalog.write_catalog(path, entries)
 
 
 def cmd_init(args) -> int:
     port = args.port
-    catalog_path = _write_catalog(args, port)
+    catalog_path = _write_catalog(args)
     config = catalog.install_config_block(
         "http://127.0.0.1:%d/v1" % port,
         model="%s/%s" % (
@@ -144,90 +142,21 @@ def cmd_init(args) -> int:
     return 0
 
 
-AGY_INSTALL_HINT = (
-    "Install Antigravity CLI with: "
-    "curl -fsSL https://antigravity.google/cli/install.sh | bash"
-)
-
-
-def _antigravity_settings(provider_id: str, model: str, *, label: str,
-                          supports_thinking: bool) -> dict:
-    slug = "%s/%s" % (provider_id, model)
-    return {
-        "modelProvider": "gemini",
-        "customModelsConfig": {
-            "customModels": {
-                slug: {
-                    "modelName": "gemini-api:///models/" + slug,
-                    "label": label,
-                    "toolFormatterType": "TOOL_FORMATTER_TYPE_NONE",
-                    "modelFeatures": {
-                        "supportsImages": False,
-                        "supportsVideo": False,
-                        "supportsAudio": False,
-                        "supportsPdf": False,
-                        "supportsToolCalls": True,
-                        "supportsThinking": supports_thinking,
-                    },
-                }
-            }
-        },
-    }
-
-
-def cmd_antigravity(args) -> int:
-    agy = shutil.which("agy")
-    if not agy:
-        print("agy not found on PATH. " + AGY_INSTALL_HINT)
-        return 1
-    provider = providers.get(args.provider)
-    model = args.model or (provider.models[0] if provider.models else "local-model")
-    config = Config(
-        provider=args.provider,
-        model=model,
-        upstream=args.upstream,
-        key_env=args.key_env,
-        api_key=args.api_key,
-        keep_namespaces=args.keep_namespaces,
-        reasoning_effort=args.reasoning_effort,
-        verbose=args.verbose,
-    )
-    settings = _antigravity_settings(
-        args.provider,
-        model,
-        label="%s (%s)" % (model, provider.label),
-        supports_thinking=bool(args.reasoning_effort),
-    )
-    directory = Path(tempfile.mkdtemp(prefix="codex-free-agy-"))
-    settings_path = directory / "settings.json"
-    settings_path.write_text(json.dumps(settings, indent=2) + "\n")
-
-    handle = server.serve_in_thread(config, args.port)
-    env = dict(os.environ)
-    env["GOOGLE_GEMINI_BASE_URL"] = "http://127.0.0.1:%d" % args.port
-    env["GEMINI_API_KEY"] = args.api_key or LOCAL_KEY
-    slug = "%s/%s" % (args.provider, model)
-    command = [agy, "--settings", str(settings_path), "--model", slug] + args.agy_args
-    try:
-        return subprocess.call(command, env=env)
-    except KeyboardInterrupt:
-        return 130
-    finally:
-        handle.shutdown()
-        handle.server_close()
-
-
 def cmd_serve(args) -> int:
+    token = os.environ.get("CODEX_FREE_KEY")
+    if not token:
+        print("Set CODEX_FREE_KEY to the same local-only token in the proxy and Codex environments.")
+        return 1
     config = Config(
         provider=args.provider,
         model=args.model or "",
         upstream=args.upstream,
         key_env=args.key_env,
-        api_key=args.api_key,
         keep_namespaces=args.keep_namespaces,
         reasoning_effort=args.reasoning_effort,
         verbose=args.verbose,
     )
+    config.client_token = token
     server.serve(config, args.port)
     return 0
 
@@ -242,23 +171,24 @@ def cmd_run(args) -> int:
         model=args.model or "",
         upstream=args.upstream,
         key_env=args.key_env,
-        api_key=args.api_key,
         keep_namespaces=args.keep_namespaces,
         reasoning_effort=args.reasoning_effort,
         verbose=args.verbose,
     )
-    catalog_path = _write_catalog(args, args.port)
-    handle = server.serve_in_thread(config, args.port)
-    env = dict(os.environ)
-    env["CODEX_FREE_KEY"] = args.api_key or LOCAL_KEY
-    command = [codex] + _codex_overrides(args, catalog_path, args.port) + args.codex_args
-    try:
-        return subprocess.call(command, env=env)
-    except KeyboardInterrupt:
-        return 130
-    finally:
-        handle.shutdown()
-        handle.server_close()
+    with tempfile.TemporaryDirectory(prefix="codex-free-") as directory:
+        catalog_path = _write_catalog(args, Path(directory) / "models.json")
+        config.client_token = secrets.token_urlsafe(32)
+        handle = server.serve_in_thread(config, args.port)
+        env = providers.client_env(args.key_env)
+        env["CODEX_FREE_KEY"] = config.client_token
+        command = [codex] + _codex_overrides(args, catalog_path, handle.server_port) + args.codex_args
+        try:
+            return subprocess.call(command, env=env)
+        except KeyboardInterrupt:
+            return 130
+        finally:
+            handle.shutdown()
+            handle.server_close()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -274,7 +204,6 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--model", help="upstream model id")
         p.add_argument("--upstream", help="override the provider base URL")
         p.add_argument("--key-env", help="env var holding the API key")
-        p.add_argument("--api-key", help="API key value (prefer --key-env)")
         p.add_argument("--port", type=int, default=DEFAULT_PORT)
         p.add_argument("--keep-namespaces", action="store_true",
                        help="expose namespace tools as ns__tool (experimental)")
@@ -298,15 +227,6 @@ def build_parser() -> argparse.ArgumentParser:
     common(init)
     init.set_defaults(func=cmd_init)
 
-    antigravity = sub.add_parser(
-        "antigravity",
-        help="start the proxy and launch Antigravity CLI against it",
-    )
-    common(antigravity)
-    antigravity.add_argument("agy_args", nargs=argparse.REMAINDER,
-                             help="arguments passed to agy (put them after --)")
-    antigravity.set_defaults(func=cmd_antigravity)
-
     models = sub.add_parser("models", help="list known providers and models")
     models.set_defaults(func=cmd_models)
 
@@ -324,8 +244,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
     if getattr(args, "codex_args", None) and args.codex_args and args.codex_args[0] == "--":
         args.codex_args = args.codex_args[1:]
-    if getattr(args, "agy_args", None) and args.agy_args and args.agy_args[0] == "--":
-        args.agy_args = args.agy_args[1:]
     return args.func(args)
 
 

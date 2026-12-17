@@ -1,9 +1,4 @@
-"""A tiny OpenAI-compatible chat server used by the tests.
-
-It plays a fixed two-turn script: ask for one shell command, then answer using
-the tool output the agent sends back. It picks the tool name from the request,
-so the same stub serves Codex (`exec_command`) and Antigravity (`run_command`).
-"""
+"""Local two-turn Chat Completions stub for the end-to-end test."""
 
 from __future__ import annotations
 
@@ -12,9 +7,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CODEX_TOOL = "exec_command"
-AGY_TOOL = "run_command"
 CODEX_CMD = "echo hello-from-codex-free"
-AGY_CMD = "echo hello-from-antigravity"
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -40,15 +33,8 @@ class _Handler(BaseHTTPRequestHandler):
         tool_output = [
             m.get("content") for m in messages if m.get("role") == "tool"
         ]
-        names = [(tool.get("function") or {}).get("name")
-                 for tool in (body.get("tools") or [])]
-        antigravity = AGY_TOOL in names
         if tool_output:
             return {"kind": "text", "text": "tool said: %s" % tool_output[-1].strip()}
-        if antigravity:
-            args = {"CommandLine": AGY_CMD, "toolSummary": "echo a test line",
-                    "WaitMsBeforeAsync": 10000, "IsDaemon": False}
-            return {"kind": "call", "name": AGY_TOOL, "arguments": args}
         args = {"cmd": CODEX_CMD, "yield_time_ms": 1000}
         return {"kind": "call", "name": CODEX_TOOL, "arguments": args}
 

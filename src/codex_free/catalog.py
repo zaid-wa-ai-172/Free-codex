@@ -104,9 +104,9 @@ def config_block(
     """A complete, valid config fragment: top-level keys first, then the table."""
     lines = ['model_provider = "%s"' % PROVIDER_KEY]
     if model:
-        lines.append('model = "%s"' % model)
+        lines.append('model = %s' % json.dumps(model, ensure_ascii=False))
     if catalog_path:
-        lines.append('model_catalog_json = "%s"' % catalog_path)
+        lines.append('model_catalog_json = %s' % json.dumps(str(catalog_path), ensure_ascii=False))
     return "\n".join(lines) + "\n\n" + provider_toml(base_url, key_env)
 
 
@@ -123,19 +123,20 @@ def install_config_block(
     header = "[model_providers.%s]" % PROVIDER_KEY
     kept: List[str] = []
     skipping = False
+    in_table = False
     for line in existing.splitlines():
         stripped = line.strip()
         if stripped.startswith("[") and stripped.endswith("]"):
+            in_table = True
             skipping = stripped == header
         if skipping:
             continue
-        if any(stripped.startswith(key + " =") for key in TOP_LEVEL_KEYS):
+        if not in_table and stripped.partition("=")[0].strip() in TOP_LEVEL_KEYS:
             continue
         kept.append(line)
 
     body = config_block(base_url, model=model, catalog_path=catalog_path)
+    top, table = body.split("\n\n", 1)
     text = "\n".join(kept).rstrip()
-    if text:
-        text += "\n\n"
-    path.write_text(text + body)
+    path.write_text(top + "\n\n" + (text + "\n\n" if text else "") + table)
     return path
