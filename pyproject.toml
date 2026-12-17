@@ -30,4 +30,4 @@ Homepage = "https://github.com/zaid-wa-ai-172/Free-codex"
 where = ["src"]
 
 [tool.setuptools.package-data]
-codex_free = ["py.typed"]
+codex_free = ["py.typed", "dashboard.html", "dashboard.css", "dashboard.js"]
