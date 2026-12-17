@@ -23,9 +23,9 @@ PROXY_PORT = 8791
 
 
 def main() -> int:
-    codex = shutil.which("codex")
-    if not codex:
-        print("SKIP: codex CLI not installed (npm install -g @openai/codex)")
+    codex = shutil.which("codex") or "/tmp/codex-install/node_modules/.bin/codex"
+    if not codex or not Path(codex).exists():
+        print("SKIP: codex CLI not installed")
         return 0
 
     fake_upstream.start(UPSTREAM_PORT)

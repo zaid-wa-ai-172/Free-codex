@@ -1,7 +1,8 @@
 """A tiny OpenAI-compatible chat server used by the tests.
 
-It plays a fixed two-turn script: ask for a shell command, then answer using
-the tool output Codex sends back.
+It plays a fixed two-turn script: ask for one shell command, then answer using
+the tool output the agent sends back. It picks the tool name from the request,
+so the same stub serves Codex (`exec_command`) and Antigravity (`run_command`).
 """
 
 from __future__ import annotations
@@ -9,6 +10,11 @@ from __future__ import annotations
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+CODEX_TOOL = "exec_command"
+AGY_TOOL = "run_command"
+CODEX_CMD = "echo hello-from-codex-free"
+AGY_CMD = "echo hello-from-antigravity"
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -29,50 +35,72 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self._json(200, {"object": "list", "data": [{"id": "stub-model"}]})
 
+    def _script(self, body):
+        messages = body.get("messages") or []
+        tool_output = [
+            m.get("content") for m in messages if m.get("role") == "tool"
+        ]
+        names = [(tool.get("function") or {}).get("name")
+                 for tool in (body.get("tools") or [])]
+        antigravity = AGY_TOOL in names
+        if tool_output:
+            return {"kind": "text", "text": "tool said: %s" % tool_output[-1].strip()}
+        if antigravity:
+            args = {"CommandLine": AGY_CMD, "toolSummary": "echo a test line",
+                    "WaitMsBeforeAsync": 10000, "IsDaemon": False}
+            return {"kind": "call", "name": AGY_TOOL, "arguments": args}
+        args = {"cmd": CODEX_CMD, "yield_time_ms": 1000}
+        return {"kind": "call", "name": CODEX_TOOL, "arguments": args}
+
+    def _chunks(self, script, body):
+        model = body.get("model")
+        base = {"id": "chatcmpl-stub", "object": "chat.completion.chunk", "model": model}
+        if script["kind"] == "text":
+            return [
+                dict(base, choices=[{"delta": {"content": "tool said: "}}]),
+                dict(base, choices=[{"delta": {"content": script["text"][11:]}}]),
+                dict(base, choices=[{"delta": {}, "finish_reason": "stop"}]),
+                dict(base, choices=[], usage={"prompt_tokens": 100,
+                                              "completion_tokens": 12,
+                                              "total_tokens": 112}),
+            ]
+        arguments = json.dumps(script["arguments"])
+        half = len(arguments) // 2
+        return [
+            dict(base, choices=[{"delta": {"tool_calls": [{
+                "index": 0, "id": "call_stub_1", "type": "function",
+                "function": {"name": script["name"], "arguments": ""}}]}}]),
+            dict(base, choices=[{"delta": {"tool_calls": [{
+                "index": 0, "function": {"arguments": arguments[:half]}}]}}]),
+            dict(base, choices=[{"delta": {"tool_calls": [{
+                "index": 0, "function": {"arguments": arguments[half:]}}]}}]),
+            dict(base, choices=[{"delta": {}, "finish_reason": "tool_calls"}]),
+            dict(base, choices=[], usage={"prompt_tokens": 200,
+                                          "completion_tokens": 20,
+                                          "total_tokens": 220}),
+        ]
+
     def do_POST(self):
         length = int(self.headers.get("content-length") or 0)
         body = json.loads(self.rfile.read(length) or b"{}")
         _Handler.requests.append(body)
-        messages = body.get("messages") or []
-        saw_tool_result = any(m.get("role") == "tool" for m in messages)
-
-        if saw_tool_result:
-            tool_output = [m for m in messages if m.get("role") == "tool"][-1]["content"]
-            chunks = [
-                {"choices": [{"delta": {"content": "tool said: "}}]},
-                {"choices": [{"delta": {"content": tool_output.strip()}}]},
-                {"choices": [{"delta": {}, "finish_reason": "stop"}]},
-                {"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 12,
-                                          "total_tokens": 112}},
-            ]
-        else:
-            chunks = [
-                {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_stub_1",
-                    "type": "function", "function": {"name": "exec_command", "arguments": ""}}]}}]},
-                {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {
-                    "arguments": '{"cmd": "echo hello-from-codex-free", '}}]}}]},
-                {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {
-                    "arguments": '"yield_time_ms": 1000}'}}]}}]},
-                {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
-                {"choices": [], "usage": {"prompt_tokens": 200, "completion_tokens": 20,
-                                          "total_tokens": 220}},
-            ]
+        script = self._script(body)
+        chunks = self._chunks(script, body)
 
         if not body.get("stream"):
-            text = "".join(c["choices"][0]["delta"].get("content", "")
-                           for c in chunks if c["choices"])
-            if saw_tool_result:
-                message = {"role": "assistant", "content": text}
+            if script["kind"] == "text":
+                message = {"role": "assistant", "content": script["text"]}
                 finish = "stop"
             else:
                 message = {"role": "assistant", "content": None, "tool_calls": [{
                     "id": "call_stub_1", "type": "function",
-                    "function": {"name": "exec_command",
-                                 "arguments": '{"cmd": "echo hello-from-codex-free", "yield_time_ms": 1000}'}}]}
+                    "function": {"name": script["name"],
+                                 "arguments": json.dumps(script["arguments"])}}]}
                 finish = "tool_calls"
             self._json(200, {"id": "chatcmpl-stub", "object": "chat.completion",
-                             "model": body.get("model"), "choices": [
-                                 {"index": 0, "message": message, "finish_reason": finish}],
+                             "model": body.get("model"),
+                             "choices": [{"index": 0, "message": message,
+                                          "finish_reason": finish}],
                              "usage": {"prompt_tokens": 10, "completion_tokens": 5,
                                        "total_tokens": 15}})
             return
@@ -82,9 +110,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("transfer-encoding", "chunked")
         self.end_headers()
         for chunk in chunks:
-            payload = dict(chunk, id="chatcmpl-stub", object="chat.completion.chunk",
-                           model=body.get("model"))
-            data = ("data: %s\n\n" % json.dumps(payload)).encode()
+            data = ("data: %s\n\n" % json.dumps(chunk)).encode()
             self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
             self.wfile.flush()
         done = b"data: [DONE]\n\n"
@@ -103,14 +129,13 @@ def start(port=8799):
 
 if __name__ == "__main__":
     import sys
+    import time
 
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8799
     print("stub chat backend on 127.0.0.1:%d" % port, flush=True)
     server = start(port)
     try:
         while True:
-            import time
-
             time.sleep(1)
     except KeyboardInterrupt:
         server.shutdown()

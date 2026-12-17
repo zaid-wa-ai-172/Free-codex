@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -143,6 +144,79 @@ def cmd_init(args) -> int:
     return 0
 
 
+AGY_INSTALL_HINT = (
+    "Install Antigravity CLI with: "
+    "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+)
+
+
+def _antigravity_settings(provider_id: str, model: str, *, label: str,
+                          supports_thinking: bool) -> dict:
+    slug = "%s/%s" % (provider_id, model)
+    return {
+        "modelProvider": "gemini",
+        "customModelsConfig": {
+            "customModels": {
+                slug: {
+                    "modelName": "gemini-api:///models/" + slug,
+                    "label": label,
+                    "toolFormatterType": "TOOL_FORMATTER_TYPE_NONE",
+                    "modelFeatures": {
+                        "supportsImages": False,
+                        "supportsVideo": False,
+                        "supportsAudio": False,
+                        "supportsPdf": False,
+                        "supportsToolCalls": True,
+                        "supportsThinking": supports_thinking,
+                    },
+                }
+            }
+        },
+    }
+
+
+def cmd_antigravity(args) -> int:
+    agy = shutil.which("agy")
+    if not agy:
+        print("agy not found on PATH. " + AGY_INSTALL_HINT)
+        return 1
+    provider = providers.get(args.provider)
+    model = args.model or (provider.models[0] if provider.models else "local-model")
+    config = Config(
+        provider=args.provider,
+        model=model,
+        upstream=args.upstream,
+        key_env=args.key_env,
+        api_key=args.api_key,
+        keep_namespaces=args.keep_namespaces,
+        reasoning_effort=args.reasoning_effort,
+        verbose=args.verbose,
+    )
+    settings = _antigravity_settings(
+        args.provider,
+        model,
+        label="%s (%s)" % (model, provider.label),
+        supports_thinking=bool(args.reasoning_effort),
+    )
+    directory = Path(tempfile.mkdtemp(prefix="codex-free-agy-"))
+    settings_path = directory / "settings.json"
+    settings_path.write_text(json.dumps(settings, indent=2) + "\n")
+
+    handle = server.serve_in_thread(config, args.port)
+    env = dict(os.environ)
+    env["GOOGLE_GEMINI_BASE_URL"] = "http://127.0.0.1:%d" % args.port
+    env["GEMINI_API_KEY"] = args.api_key or LOCAL_KEY
+    slug = "%s/%s" % (args.provider, model)
+    command = [agy, "--settings", str(settings_path), "--model", slug] + args.agy_args
+    try:
+        return subprocess.call(command, env=env)
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        handle.shutdown()
+        handle.server_close()
+
+
 def cmd_serve(args) -> int:
     config = Config(
         provider=args.provider,
@@ -224,6 +298,15 @@ def build_parser() -> argparse.ArgumentParser:
     common(init)
     init.set_defaults(func=cmd_init)
 
+    antigravity = sub.add_parser(
+        "antigravity",
+        help="start the proxy and launch Antigravity CLI against it",
+    )
+    common(antigravity)
+    antigravity.add_argument("agy_args", nargs=argparse.REMAINDER,
+                             help="arguments passed to agy (put them after --)")
+    antigravity.set_defaults(func=cmd_antigravity)
+
     models = sub.add_parser("models", help="list known providers and models")
     models.set_defaults(func=cmd_models)
 
@@ -241,6 +324,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
     if getattr(args, "codex_args", None) and args.codex_args and args.codex_args[0] == "--":
         args.codex_args = args.codex_args[1:]
+    if getattr(args, "agy_args", None) and args.agy_args and args.agy_args[0] == "--":
+        args.agy_args = args.agy_args[1:]
     return args.func(args)
 
 

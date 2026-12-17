@@ -116,11 +116,7 @@ def install_config_block(
     model: Optional[str] = None,
     catalog_path: Optional[Path] = None,
 ) -> Path:
-    """Add or replace the codex-free settings in ~/.codex/config.toml.
-
-    Top-level keys go first so they cannot land inside whatever table the file
-    happened to end with; the provider table is appended at the end.
-    """
+    """Add or replace the codex-free settings in ~/.codex/config.toml."""
     path = codex_home() / "config.toml"
     path.parent.mkdir(parents=True, exist_ok=True)
     existing = path.read_text() if path.exists() else ""
@@ -137,16 +133,9 @@ def install_config_block(
             continue
         kept.append(line)
 
-    head = ['model_provider = "%s"' % PROVIDER_KEY]
-    if model:
-        head.append('model = "%s"' % model)
-    if catalog_path:
-        head.append('model_catalog_json = "%s"' % catalog_path)
-
-    body = "\n".join(kept).strip()
-    parts = ["\n".join(head)]
-    if body:
-        parts.append(body)
-    parts.append(provider_toml(base_url))
-    path.write_text("\n\n".join(parts) + "\n")
+    body = config_block(base_url, model=model, catalog_path=catalog_path)
+    text = "\n".join(kept).rstrip()
+    if text:
+        text += "\n\n"
+    path.write_text(text + body)
     return path

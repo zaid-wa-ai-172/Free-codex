@@ -24,7 +24,7 @@ dependencies = []
 codex-free = "codex_free.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/<your-user>/codex-free"
+Homepage = "https://github.com/YOUR-USER/codex-free"
 
 [tool.setuptools.packages.find]
 where = ["src"]

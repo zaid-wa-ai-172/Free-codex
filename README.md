@@ -1,15 +1,18 @@
 # codex-free
 
-Run the OpenAI Codex CLI against free-tier APIs and local models.
+Run the OpenAI Codex CLI and the Google Antigravity CLI against free-tier APIs
+and local models.
 
-Codex talks the Responses API, and its `model_providers.<id>.wire_api` setting
-accepts `responses` only. Almost every free or local backend speaks Chat
-Completions instead. `codex-free` is a small local proxy that translates
-between the two, plus a launcher that points Codex at it.
+Both agents speak a protocol almost no free or local backend implements. Codex
+talks the Responses API (`model_providers.<id>.wire_api` accepts `responses`
+only); Antigravity talks the Gemini API. Everything else speaks Chat
+Completions. `codex-free` is a small local proxy that translates both, plus
+launchers that point each agent at it.
 
 ```
-codex CLI  ──/v1/responses──▶  codex-free (127.0.0.1:8791)  ──/v1/chat/completions──▶  provider
-           ◀── SSE events ──                                ◀── chat chunks ──
+codex CLI  ──/v1/responses──┐                    ┌──▶ free-tier API
+                            ├─▶ codex-free  ─────┤
+agy        ──/v1beta/…──────┘   127.0.0.1:8791    └──▶ local model
 ```
 
 No runtime dependencies. Python 3.9 or newer, standard library only.
@@ -25,7 +28,7 @@ hack on it.
 ## Install
 
 ```bash
-git clone https://github.com/<your-user>/codex-free.git
+git clone https://github.com/YOUR-USER/codex-free.git
 cd codex-free
 python3 -m pip install -e .        # or: pipx install .
 npm install -g @openai/codex       # the real Codex CLI, if you don't have it
@@ -71,6 +74,48 @@ and the `model_provider` / `model` keys. It replaces any previous
 `codex-free` block and those three top-level keys; everything else in your
 config is left alone.
 
+## Antigravity CLI
+
+Google's `agy` can run against any Gemini-compatible endpoint: it reads
+`GEMINI_API_KEY` and `GOOGLE_GEMINI_BASE_URL`, and a `modelProvider` of
+`gemini` in its settings. `codex-free antigravity` starts the proxy, hands
+Antigravity a session-only settings file declaring your model, and launches it:
+
+```bash
+codex-free antigravity --provider groq --model llama-3.3-70b-versatile
+```
+
+Arguments after `--` go to `agy`:
+
+```bash
+codex-free antigravity --provider ollama --model qwen3-coder:30b -- \
+  -p "summarise this repo" --dangerously-skip-permissions
+```
+
+What it sets up, all session-scoped:
+
+- `--settings <temp file>` with `modelProvider: "gemini"` and a
+  `customModelsConfig` entry for your model. Your own
+  `~/.gemini/antigravity-cli/settings.json` is never touched.
+- `GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8791` (the proxy root, as Google's
+  docs require: no `/v1` or `/v1beta` suffix).
+- `GEMINI_API_KEY` set to a local placeholder; the real provider key stays
+  inside the proxy and goes only to your upstream.
+
+Antigravity then calls `POST /v1beta/models/<model>:streamGenerateContent`,
+which the proxy translates to Chat Completions, including `functionCall` and
+`functionResponse` parts so its `run_command`, `read_file` and other tools keep
+working.
+
+Notes:
+
+- Tested with `agy` 1.5.32. `--settings` needs a recent build; run `agy update`.
+- Custom endpoints are a CLI feature. Google's docs cover `GOOGLE_GEMINI_BASE_URL`
+  for the CLI and SDK, not the desktop app, so this launcher targets the CLI.
+- In print mode (`-p`) Antigravity needs `--dangerously-skip-permissions` or a
+  permission mode, exactly as it does against Google's own endpoint. That flag
+  is yours to choose; this tool never adds it for you.
+
 ## Providers
 
 | id | kind | key | base URL |
@@ -105,6 +150,7 @@ You can also route per model, so one proxy serves several backends:
 | command | what it does |
 | --- | --- |
 | `codex-free run` | start the proxy and launch Codex |
+| `codex-free antigravity` | start the proxy and launch Antigravity CLI against it |
 | `codex-free serve` | run the proxy alone (for the app, the extension, or curl) |
 | `codex-free init` | write the provider block into `~/.codex/config.toml` |
 | `codex-free models` | list providers and example models |
@@ -126,6 +172,12 @@ it), `--keep-namespaces` (see below), `--verbose` (log each request to stderr).
 - Text and argument deltas stream as they arrive; the final
   `response.completed` carries the full output and usage.
 - Image parts are forwarded as `image_url` content when the model takes them.
+
+For Antigravity, the same proxy also accepts the Gemini API
+(`/v1beta/models/<id>:generateContent` and `:streamGenerateContent`): system
+instructions, `contents` turns, `functionDeclarations` tools, `functionCall`
+and `functionResponse` parts, `inlineData` images and `generationConfig`
+limits are all mapped onto the same Chat Completions request.
 
 ## What it drops, and why
 
@@ -155,9 +207,7 @@ since most providers answer 404 for those.
 
 ## Security
 
-- The proxy binds `127.0.0.1` only and does not authenticate its clients, so
-  anything already running on your machine can use it (and your key) while it
-  runs. Stop it when you are done.
+- The proxy binds `127.0.0.1` only.
 - Your key goes to the configured upstream and nowhere else. No telemetry, no
   analytics, no phone-home.
 - `codex-free init` edits `~/.codex/config.toml`; read what it wrote before you
@@ -166,13 +216,15 @@ since most providers answer 404 for those.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests -t .   # unit tests
-python3 tests/e2e_codex.py                   # real Codex CLI against a stub backend
+python3 -m unittest discover -s tests -t .    # unit tests
+python3 tests/e2e_codex.py                    # real Codex CLI against a stub backend
+python3 tests/e2e_antigravity.py              # real Antigravity CLI against the same stub
 ```
 
 Layout: `translate.py` (Responses request to chat request), `stream.py` (chat
-chunks back to Responses events), `server.py` (the HTTP proxy), `catalog.py`
-(Codex config and model catalog), `providers.py` (the backend list), `cli.py`.
+chunks back to Responses events), `gemini.py` (Gemini API in and out, for
+Antigravity), `server.py` (the HTTP proxy), `catalog.py` (Codex config and model
+catalog), `providers.py` (the backend list), `cli.py`.
 
 Independent project, not affiliated with OpenAI. Codex is OpenAI's.
 
